@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var isTargeted = false
     @State private var currentURL: URL?
     @State private var folderImages: [URL] = []
+    @State private var deletionHistory: [TrashUndoBatch] = []
     @State private var showInfoPanel = false
     @State private var actualSize = false
     @State private var zoomAnchor: ZoomAnchor?
@@ -92,9 +93,10 @@ struct ContentView: View {
             }
         )
         .background(
-            CommandDeleteHandler {
-                moveCurrentImageToTrash()
-            }
+            CommandDeleteHandler(
+                onCommandDelete: { moveCurrentImageToTrash() },
+                onCommandUndo: { undoLastDeletion() }
+            )
         )
         .background(
             CommandCopyHandler(
@@ -303,9 +305,14 @@ struct ContentView: View {
         if let v = tiff?["Make"] as? String ?? props["Make"] as? String {
             lines.append(InfoItem(label: "相机品牌", value: v))
         }
-        // 相机型号（在 {TIFF} 里）
-        if let v = tiff?["Model"] as? String ?? props["Model"] as? String {
-            lines.append(InfoItem(label: "相机型号", value: v))
+        // 优先显示真实型号，仅在缺失时按原始像素尺寸推测。
+        let cameraModel = CameraResolutionReference.displayModel(
+            metadataModels: [tiff?["Model"] as? String, props["Model"] as? String],
+            width: (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue ?? 0,
+            height: (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue ?? 0
+        )
+        if let cameraModel {
+            lines.append(InfoItem(label: "相机型号", value: cameraModel))
         }
         // 镜头品牌
         if let v = props["LensMake"] as? String ?? exif?["LensMake"] as? String {
@@ -313,12 +320,13 @@ struct ContentView: View {
         }
         // 镜头型号（在 {Exif} 里）
         let exifLensModel = (exif?["LensModel"] as? String ?? props["LensModel"] as? String)
-            .map(trimMetadataText)
-        if let exifLensModel {
+            .map { trimMetadataText($0.components(separatedBy: "|")[0]) }
+        let hasLensModel = !(exifLensModel ?? "").isEmpty
+        if hasLensModel, let exifLensModel {
             lines.append(InfoItem(label: "镜头型号", value: exifLensModel))
         }
-        // Adobe XMP 中单独记录的镜头描述。
-        if let v = xmpLens.map(trimMetadataText), v != exifLensModel {
+        // 型号缺失时才显示 Adobe XMP 镜头描述与镜头规格。
+        if !hasLensModel, let v = xmpLens.map(trimMetadataText), !v.isEmpty {
             lines.append(InfoItem(label: "镜头描述", value: v))
         }
         // 镜头ID（在 {ExifAux} 里，可能是 Int 或其他类型）
@@ -328,7 +336,8 @@ struct ContentView: View {
             }
         }
         // 镜头规格
-        if let v = (props["LensSpecification"] as? [Any]) ?? (exif?["LensSpecification"] as? [Any]), !v.isEmpty {
+        if !hasLensModel,
+           let v = (props["LensSpecification"] as? [Any]) ?? (exif?["LensSpecification"] as? [Any]), !v.isEmpty {
             lines.append(InfoItem(label: "镜头规格", value: formatLensSpec(v)))
         }
         // 创建时间使用 EXIF CreateDate（DateTimeDigitized）；ModifyDate 对应 TIFF DateTime。
@@ -347,6 +356,21 @@ struct ContentView: View {
             if v > 0.0 {
                 lines.append(InfoItem(label: "曝光时间", value: formatExposure(v)))
             }
+        }
+        // EXIF ExposureBiasValue (0x9204)，保留正负号，0 EV 也显示。
+        if let bias = numberValue(exif?["ExposureBiasValue"]), bias.isFinite {
+            lines.append(InfoItem(label: "曝光补偿", value: ExposureMetadata.compensation(bias)))
+        }
+        // 直接读取曝光程序，不根据快门、光圈或曝光补偿猜测自动/手动。
+        if let program = (exif?["ExposureProgram"] as? NSNumber)?.intValue {
+            let isSony = ((tiff?["Make"] as? String) ?? (props["Make"] as? String) ?? "")
+                .lowercased().contains("sony")
+            let value = program == 1 && isSony && sonyAutoISO(
+                from: url, software: (tiff?["Software"] as? String) ?? "",
+                model: (tiff?["Model"] as? String) ?? ""
+            ) == true
+                ? "ISO自动" : ExposureMetadata.program(program)
+            lines.append(InfoItem(label: "曝光程序", value: value))
         }
         // 光圈值
         if let v = exif?["FNumber"] as? Double {
@@ -414,7 +438,10 @@ struct ContentView: View {
         // Sony 将色温和 CreativeStyle 存储在 MakerNote 中，ImageIO 不会将其公开为属性。
         if cameraMake.contains("sony") {
             if let colorTemperature = sonyMakerNoteValue(from: url, tag: 0xb021) {
-                let value = colorTemperature == 0 ? "自动" : "\(colorTemperature) K"
+                let value = ColorTemperatureMetadata.display(
+                    temperature: colorTemperature,
+                    lightSource: (exif?["LightSource"] as? NSNumber)?.intValue
+                )
                 lines.append(InfoItem(label: "色温", value: value))
             }
             if let creativeStyle = sonyMakerNoteString(from: url, tag: 0xb020) {
@@ -891,6 +918,65 @@ struct ContentView: View {
         return nil
     }
 
+    /// Sony Tag9401 的 ISOInfo：按 ExifTool Sony.pm 的版本偏移读取。
+    /// 仅确认 ISOSetting=0 时返回自动；不支持的结构返回 nil，不推测。
+    private func sonyAutoISO(from url: URL, software: String, model: String) -> Bool? {
+        guard let data = try? Data(contentsOf: url),
+              let exifRange = data.range(of: Data([0x45, 0x78, 0x69, 0x66, 0, 0])) else { return nil }
+        let base = exifRange.upperBound
+        guard littleEndianUInt32(in: data, at: base) == 0x002a4949 else { return nil }
+        func entry(_ tag: UInt16, inIFD offset: Int) -> Int? {
+            guard let count = littleEndianUInt16(in: data, at: offset),
+                  offset >= base, offset + 2 + Int(count) * 12 <= data.count else { return nil }
+            for index in 0..<Int(count) {
+                let position = offset + 2 + index * 12
+                if littleEndianUInt16(in: data, at: position) == tag { return position }
+            }
+            return nil
+        }
+        guard let rootOffset = littleEndianUInt32(in: data, at: base + 4),
+              let exifEntry = entry(0x8769, inIFD: base + Int(rootOffset)),
+              let exifOffset = littleEndianUInt32(in: data, at: exifEntry + 8),
+              let makerEntry = entry(0x927c, inIFD: base + Int(exifOffset)),
+              let makerOffset = littleEndianUInt32(in: data, at: makerEntry + 8) else { return nil }
+        let makerStart = base + Int(makerOffset)
+        guard makerStart + 12 <= data.count,
+              data.subdata(in: makerStart..<(makerStart + 8)) == Data("SONY DSC".utf8),
+              let tagEntry = entry(0x9401, inIFD: makerStart + 12),
+              littleEndianUInt16(in: data, at: tagEntry + 2) == 7,
+              let count = littleEndianUInt32(in: data, at: tagEntry + 4), count > 0,
+              let offset = littleEndianUInt32(in: data, at: tagEntry + 8) else { return nil }
+        let start = base + Int(offset)
+        guard start >= base, start + Int(count) <= data.count else { return nil }
+        let version = Int(sonyDecipherByte(data[start]))
+        let isoOffset: Int
+        switch version {
+        case 181: isoOffset = 0x03e2
+        case 185, 186, 187: isoOffset = 0x03f4
+        case 178: isoOffset = 0x044e
+        case 198: isoOffset = 0x0453
+        case 148: isoOffset = 0x0498
+        case 167:
+            isoOffset = software.hasPrefix("ILCE-7M4 v2") || software.hasPrefix("ILCE-7M4 v3") ? 0x049e : 0x049d
+        case 160, 164:
+            isoOffset = version == 164 && software.hasPrefix("ILCE-1 v2") ? 0x04a2 : 0x04a1
+        case 152, 154: isoOffset = 0x04a2
+        case 155: isoOffset = model.hasPrefix("ZV-1M2") ? 0x04ba : 0x04a2
+        case 144, 146: isoOffset = 0x059d
+        case 68: isoOffset = 0x0634
+        case 73, 74: isoOffset = 0x0636
+        case 78: isoOffset = 0x064c
+        case 90: isoOffset = 0x0653
+        case 93, 94: isoOffset = 0x0678
+        case 100, 103: isoOffset = 0x06b8
+        case 124, 125: isoOffset = 0x06de
+        case 127, 128, 130: isoOffset = 0x06e7
+        default: return nil
+        }
+        guard isoOffset + 5 <= Int(count) else { return nil }
+        return sonyDecipherByte(data[start + isoOffset]) == 0
+    }
+
     /// 读取 Sony MakerNote 中以 ASCII 形式保存的标签值。
     private func sonyMakerNoteString(from url: URL, tag: UInt16) -> String? {
         guard let imageData = try? Data(contentsOf: url),
@@ -1121,21 +1207,25 @@ struct ContentView: View {
         guard let current = currentURL,
               let index = imageIndex(for: current) else { return false }
         let companionRAWs = matchingRawFiles(for: current)
+        var batch = TrashUndoBatch(imageURL: current)
         do {
-            try FileManager.default.trashItem(at: current, resultingItemURL: nil)
+            try batch.trash(current)
         } catch {
-            print("[EasyViewer] 无法移到废纸篓: \(error.localizedDescription)")
+            showToast("删除失败：\(error.localizedDescription)")
             return true
         }
         Self.moveToTrashSound?.play()
-        showToast("图片已移到废纸篓")
+        var rawFailures = 0
         for rawURL in companionRAWs {
             do {
-                try FileManager.default.trashItem(at: rawURL, resultingItemURL: nil)
+                try batch.trash(rawURL)
             } catch {
+                rawFailures += 1
                 print("[EasyViewer] 无法将配对 RAW 移到废纸篓 (\(rawURL.lastPathComponent)): \(error.localizedDescription)")
             }
         }
+        deletionHistory.append(batch)
+        showToast(rawFailures == 0 ? "图片已移到废纸篓" : "图片已删除，\(rawFailures) 个 RAW 删除失败")
 
         folderImages.remove(at: index)
         guard !folderImages.isEmpty else {
@@ -1162,6 +1252,22 @@ struct ContentView: View {
         return true
     }
 
+    private func undoLastDeletion() -> Bool {
+        guard var batch = deletionHistory.popLast() else { return false }
+        let errors = batch.restore()
+        // 部分恢复失败时保留剩余项，下次 Command+Z 可重试，不丢失记录。
+        if !batch.files.isEmpty {
+            deletionHistory.append(batch)
+        }
+        if FileManager.default.fileExists(atPath: batch.imageURL.path),
+           !batch.files.contains(where: { $0.originalURL == batch.imageURL }) {
+            loadImage(from: batch.imageURL)
+            if actualSize { zoomAnchor = focusPointAnchor(for: batch.imageURL) }
+        }
+        showToast(errors.isEmpty ? "已恢复 \(batch.imageURL.lastPathComponent)" : "恢复未完成：\(errors.joined(separator: "；"))")
+        return true
+    }
+
     private func matchingRawFiles(for imageURL: URL) -> [URL] {
         let rawExtensions: Set<String> = ["ARW", "NEF", "CR2", "CR3", "RAF", "RW2"]
         let baseName = imageURL.deletingPathExtension().lastPathComponent
@@ -1175,6 +1281,144 @@ struct ContentView: View {
             rawExtensions.contains(url.pathExtension.uppercased())
                 && url.deletingPathExtension().lastPathComponent == baseName
         }
+    }
+}
+
+// 每次删除是一组操作，记录废纸篓实际路径，避免同名文件导致恢复错误。
+private struct TrashUndoBatch {
+    struct FileRecord {
+        let originalURL: URL
+        let trashedURL: URL
+    }
+
+    let imageURL: URL
+    var files: [FileRecord] = []
+
+    mutating func trash(_ url: URL) throws {
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
+        if let destination {
+            files.append(FileRecord(originalURL: url, trashedURL: destination as URL))
+        }
+    }
+
+    mutating func restore() -> [String] {
+        var remaining: [FileRecord] = []
+        var errors: [String] = []
+        for file in files {
+            do {
+                // moveItem 遇到同名文件会失败，不覆盖用户后来创建的文件。
+                try FileManager.default.moveItem(at: file.trashedURL, to: file.originalURL)
+            } catch {
+                remaining.append(file)
+                errors.append("\(file.originalURL.lastPathComponent)：\(error.localizedDescription)")
+            }
+        }
+        files = remaining
+        return errors
+    }
+}
+
+private enum ColorTemperatureMetadata {
+    // EXIF LightSource 对照；只在未记录具体色温时使用光源名称。
+    static func display(temperature: UInt32, lightSource: Int?) -> String {
+        guard temperature == 0 else { return "\(temperature) K" }
+        guard let lightSource, lightSource != 0 else { return "自动" }
+        switch lightSource {
+        case 1: return "日光"
+        case 2: return "荧光灯"
+        case 3: return "钨丝灯"
+        case 4: return "闪光灯"
+        case 9: return "晴天"
+        case 10: return "阴天"
+        case 11: return "阴影"
+        case 12: return "日光色荧光灯"
+        case 13: return "昼白色荧光灯"
+        case 14: return "冷白色荧光灯"
+        case 15: return "白色荧光灯"
+        case 16: return "暖白色荧光灯"
+        case 17: return "标准光源 A"
+        case 18: return "标准光源 B"
+        case 19: return "标准光源 C"
+        case 20: return "D55"
+        case 21: return "D65"
+        case 22: return "D75"
+        case 23: return "D50"
+        case 24: return "ISO 摄影棚钨丝灯"
+        case 255: return "其他光源"
+        default: return "未知光源（\(lightSource)）"
+        }
+    }
+}
+
+private enum ExposureMetadata {
+    static func compensation(_ value: Double) -> String {
+        // 两位小数足以呈现常见的 1/3、2/3 档，避免有理数转换后的长尾。
+        let rounded = (value * 100).rounded() / 100
+        let text = String(format: "%.2f", rounded)
+            .replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+        return "\(rounded > 0 ? "+" : "")\(rounded == 0 ? "0" : text) EV"
+    }
+
+    static func program(_ value: Int) -> String {
+        switch value {
+        case 0: return "未定义"
+        case 1: return "手动"
+        case 2: return "程序自动"
+        case 3: return "光圈优先自动"
+        case 4: return "快门优先自动"
+        case 5: return "创意程序"
+        case 6: return "运动程序"
+        case 7: return "人像模式"
+        case 8: return "风景模式"
+        default: return "未知"
+        }
+    }
+
+
+}
+
+// Source: https://zhouhang95.github.io/toolbox/camera-res/index.html
+// 分辨率只能提供候选型号；方括号用于区分推测结果和照片原有元数据。
+private enum CameraResolutionReference {
+    private static let entries: [(model: String, width: Int, height: Int)] = [
+        ("R6", 5472, 3648),
+        ("5D2", 5616, 3744),
+        ("5D3", 5760, 3840),
+        ("Z5", 6016, 4016),
+        ("Z6", 6048, 4024),
+        ("ZF/Z63/Z52", 6048, 4032),
+        ("A6700", 6192, 4128),
+        ("6D2/EOS RP", 6240, 4160),
+        ("5D4/EOS R", 6720, 4480),
+        ("R63", 6960, 4640),
+        ("A7M4", 7008, 4672),
+        ("K1/D810", 7360, 4912),
+        ("A7R3", 7952, 5304),
+        ("S1R2", 8144, 5424),
+        ("R5", 8192, 5464),
+        ("Z7", 8256, 5504),
+        ("GFX50", 8256, 6192),
+        ("S1R", 8368, 5584),
+        ("A1", 8640, 5760),
+        ("5DS", 8688, 5792),
+        ("A7R4", 9504, 6336),
+        ("A7R6", 9984, 6656),
+        ("GFX100", 11648, 8736)
+    ]
+
+    static func displayModel(metadataModels: [String?], width: Int, height: Int) -> String? {
+        for model in metadataModels {
+            if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return model
+            }
+        }
+        guard width > 0, height > 0,
+              let match = entries.first(where: {
+                  ($0.width == width && $0.height == height)
+                      || ($0.width == height && $0.height == width)
+              }) else { return nil }
+        return "[\(match.model)]"
     }
 }
 
@@ -1687,9 +1931,11 @@ struct FileDropZone: NSViewRepresentable {
 /// 直接监听 AppKit 键盘事件，避免 ⌘⌫ 被系统菜单快捷键抢占。
 struct CommandDeleteHandler: NSViewRepresentable {
     var onCommandDelete: () -> Bool
+    var onCommandUndo: () -> Bool
 
     final class Coordinator {
         var handler: () -> Bool = { false }
+        var undoHandler: () -> Bool = { false }
         var monitor: Any?
 
         deinit {
@@ -1702,12 +1948,14 @@ struct CommandDeleteHandler: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let coordinator = context.coordinator
         coordinator.handler = onCommandDelete
+        coordinator.undoHandler = onCommandUndo
         coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator] event in
-            guard event.keyCode == 51, // Backspace
-                  event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command),
-                  coordinator?.handler() == true else {
-                return event
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.keyCode == 6, modifiers == .command {
+                return coordinator?.undoHandler() == true ? nil : event
             }
+            guard event.keyCode == 51, modifiers.contains(.command),
+                  coordinator?.handler() == true else { return event }
             return nil
         }
         return NSView()
@@ -1715,6 +1963,7 @@ struct CommandDeleteHandler: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.handler = onCommandDelete
+        context.coordinator.undoHandler = onCommandUndo
     }
 }
 
