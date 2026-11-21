@@ -13,6 +13,8 @@ import Accelerate
 import Vision
 
 struct ContentView: View {
+    @MainActor private static var hasWarmedUpFaceDetection = false
+
     private static let moveToTrashSound = NSSound(
         contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/drag to trash.aif",
         byReference: true
@@ -1146,6 +1148,11 @@ struct ContentView: View {
 
     private func loadImage(from url: URL) {
         let image = decodedImage(from: url)
+        if image != nil, !Self.hasWarmedUpFaceDetection {
+            Self.hasWarmedUpFaceDetection = true
+            // 每个进程用首张成功打开的图片预热 Vision，结果不写入对焦点缓存。
+            _ = nearestFaceFocusPoint(from: url)
+        }
         droppedImage = image
         resolvedFocusPoints = nil
         currentURL = url
