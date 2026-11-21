@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 import AppKit
 import ImageIO
 import Accelerate
+import Vision
 
 struct ContentView: View {
     private static let moveToTrashSound = NSSound(
@@ -27,6 +28,7 @@ struct ContentView: View {
     @State private var zoomAnchor: ZoomAnchor?
     @State private var showFocusPoints = false
     @State private var focusPoints: [CGPoint] = []
+    @State private var resolvedFocusPoints: [CGPoint]?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @FocusState private var isFocused: Bool
@@ -523,7 +525,8 @@ struct ContentView: View {
 
     /// Sony 的 MakerNote Y 坐标以图片顶部为原点，NSView 以底部为原点。
     private func focusPointAnchor(for url: URL) -> ZoomAnchor? {
-        guard let points = focusPoints(from: url), !points.isEmpty else { return nil }
+        let points = focusPoints(from: url)
+        guard !points.isEmpty else { return nil }
         let averageX = points.map(\.x).reduce(0, +) / CGFloat(points.count)
         let averageY = points.map(\.y).reduce(0, +) / CGFloat(points.count)
         return ZoomAnchor(
@@ -581,8 +584,41 @@ struct ContentView: View {
         return nil
     }
 
+    private func focusPoints(from url: URL) -> [CGPoint] {
+        if let resolvedFocusPoints { return resolvedFocusPoints }
+        let points: [CGPoint]
+        if let recorded = recordedFocusPoints(from: url), !recorded.isEmpty {
+            points = recorded
+        } else {
+            points = nearestFaceFocusPoint(from: url).map { [$0] } ?? []
+        }
+        resolvedFocusPoints = points
+        return points
+    }
+
+    private func nearestFaceFocusPoint(from url: URL) -> CGPoint? {
+        // 在已应用 EXIF 方向的缩略图上检测，竖中轴线与显示方向一致。
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(
+                  source, CGImageSourceGetPrimaryImageIndex(source), [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceThumbnailMaxPixelSize: 1600
+                  ] as CFDictionary
+              ) else { return nil }
+        let request = VNDetectFaceRectanglesRequest()
+        guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil else { return nil }
+
+        let face = request.results?.min {
+            abs($0.boundingBox.midX - 0.5) < abs($1.boundingBox.midX - 0.5)
+        }
+        guard let bounds = face?.boundingBox else { return nil }
+        // Vision 的原点在左下，现有对焦点坐标的原点在左上。
+        return CGPoint(x: bounds.midX, y: 1 - bounds.maxY + bounds.height / 3)
+    }
+
     /// 读取目前支持的相机对焦点，坐标已转换为图片显示方向。
-    private func focusPoints(from url: URL) -> [CGPoint]? {
+    private func recordedFocusPoints(from url: URL) -> [CGPoint]? {
         let make = cameraMake(from: url)
         if make.contains("panasonic") { return panasonicFocusPoints(from: url) }
         if make.contains("nikon") { return nikonFocusPoints(from: url) }
@@ -1111,6 +1147,7 @@ struct ContentView: View {
     private func loadImage(from url: URL) {
         let image = decodedImage(from: url)
         droppedImage = image
+        resolvedFocusPoints = nil
         currentURL = url
         refreshFocusPoints()
         loadFolder(for: url)
@@ -1194,6 +1231,7 @@ struct ContentView: View {
         let next = ((idx + delta) % count + count) % count
         let url = folderImages[next]
         let image = decodedImage(from: url)
+        resolvedFocusPoints = nil
         currentURL = url
         droppedImage = image
         if actualSize {
@@ -1229,6 +1267,7 @@ struct ContentView: View {
 
         folderImages.remove(at: index)
         guard !folderImages.isEmpty else {
+            resolvedFocusPoints = nil
             currentURL = nil
             droppedImage = nil
             focusPoints = []
@@ -1239,10 +1278,12 @@ struct ContentView: View {
         let nextIndex = min(index, folderImages.count - 1)
         let nextURL = folderImages[nextIndex]
         guard let image = decodedImage(from: nextURL) else {
+            resolvedFocusPoints = nil
             currentURL = nextURL
             droppedImage = nil
             return true
         }
+        resolvedFocusPoints = nil
         currentURL = nextURL
         droppedImage = image
         if actualSize {
