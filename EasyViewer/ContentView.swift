@@ -181,10 +181,10 @@ struct ContentView: View {
     private var windowTitle: String {
         guard let current = currentURL else { return "EasyViewer" }
         if folderImages.isEmpty {
-            return current.lastPathComponent
+            return "\(current.lastPathComponent) — \(current.deletingLastPathComponent().lastPathComponent)"
         }
         let index = (imageIndex(for: current).map { $0 + 1 }) ?? 0
-        return "\(current.lastPathComponent) — (\(index) / \(folderImages.count))"
+        return "\(current.lastPathComponent) — (\(index) / \(folderImages.count)) — \(current.deletingLastPathComponent().lastPathComponent)"
     }
 
     private var infoPanel: some View {
