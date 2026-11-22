@@ -24,6 +24,7 @@ struct ContentView: View {
     @State private var isTargeted = false
     @State private var currentURL: URL?
     @State private var folderImages: [URL] = []
+    @State private var jumpsBetweenFolders = false
     @State private var deletionHistory: [TrashUndoBatch] = []
     @State private var showInfoPanel = false
     @State private var actualSize = false
@@ -159,6 +160,11 @@ struct ContentView: View {
         }
         .onKeyPress("f") {
             toggleFocusPoints()
+            return .handled
+        }
+        .onKeyPress(.tab) {
+            jumpsBetweenFolders.toggle()
+            showToast(jumpsBetweenFolders ? "文件夹跳转模式" : "文件夹循环模式")
             return .handled
         }
         .onKeyPress(.space) {
@@ -1201,19 +1207,46 @@ struct ContentView: View {
     private func loadFolder(for url: URL) {
         let dir = url.deletingLastPathComponent()
         do {
-        let urls = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-        let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "hif"]
-        folderImages = urls.filter { fileURL in
-            guard supportedExtensions.contains(fileURL.pathExtension.lowercased()),
-                  let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
-                  values.isRegularFile == true else { return false }
-            return true
-        }.sorted {
-                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
-            }
+            folderImages = try images(in: dir)
         } catch {
             print("[EasyViewer] 读取目录失败: \(error.localizedDescription)")
             folderImages = [url]
+        }
+    }
+
+    private func images(in directory: URL) throws -> [URL] {
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey]
+        )
+        let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "hif"]
+        return urls.filter { url in
+            supportedExtensions.contains(url.pathExtension.lowercased())
+                && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }.sorted(by: finderNameOrder)
+    }
+
+    private func finderNameOrder(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+    }
+
+    private func jumpToSiblingFolder(from image: URL, forward: Bool) {
+        let folder = image.deletingLastPathComponent().standardizedFileURL
+        let parent = folder.deletingLastPathComponent()
+        guard parent.path != folder.path,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: parent, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+              ) else { return }
+        let siblings = entries.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.sorted(by: finderNameOrder)
+        guard let index = siblings.firstIndex(where: { $0.standardizedFileURL.path == folder.path }) else { return }
+        let candidates = forward ? Array(siblings.dropFirst(index + 1)) : Array(siblings.prefix(index).reversed())
+        for candidate in candidates {
+            guard let images = try? images(in: candidate),
+                  let target = forward ? images.first : images.last else { continue }
+            folderImages = images
+            displayNavigatedImage(at: target)
+            return
         }
     }
 
@@ -1229,14 +1262,22 @@ struct ContentView: View {
         }
     }
 
-    // 切换到前/后一张图片（循环）
+    // 切换到前/后一张图片，按当前模式处理目录边界。
     private func navigate(delta: Int) {
         guard let current = currentURL,
               let idx = imageIndex(for: current),
               !folderImages.isEmpty else { return }
         let count = folderImages.count
-        let next = ((idx + delta) % count + count) % count
-        let url = folderImages[next]
+        let destination = idx + delta
+        if jumpsBetweenFolders, !(0..<count).contains(destination) {
+            jumpToSiblingFolder(from: current, forward: delta > 0)
+            return
+        }
+        let next = (destination % count + count) % count
+        displayNavigatedImage(at: folderImages[next])
+    }
+
+    private func displayNavigatedImage(at url: URL) {
         let image = decodedImage(from: url)
         resolvedFocusPoints = nil
         currentURL = url
