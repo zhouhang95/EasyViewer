@@ -1240,7 +1240,15 @@ struct ContentView: View {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         }.sorted(by: finderNameOrder)
         guard let index = siblings.firstIndex(where: { $0.standardizedFileURL.path == folder.path }) else { return }
-        let candidates = forward ? Array(siblings.dropFirst(index + 1)) : Array(siblings.prefix(index).reversed())
+        let candidates: [URL]
+        if forward {
+            // 先向后找可浏览的目录，到末尾后从第一个目录继续。
+            candidates = Array(siblings.dropFirst(index + 1)) + Array(siblings.prefix(index + 1))
+        } else {
+            // 先向前找，到开头后从最后一个目录反向继续。
+            candidates = Array(siblings.prefix(index).reversed())
+                + Array(siblings.dropFirst(index).reversed())
+        }
         for candidate in candidates {
             guard let images = try? images(in: candidate),
                   let target = forward ? images.first : images.last else { continue }
