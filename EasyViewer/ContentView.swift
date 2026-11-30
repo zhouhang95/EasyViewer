@@ -1479,7 +1479,7 @@ private enum ExposureMetadata {
 // 分辨率只能提供候选型号；方括号用于区分推测结果和照片原有元数据。
 private enum CameraResolutionReference {
     private static let entries: [(model: String, width: Int, height: Int)] = [
-        ("R6", 5472, 3648),
+        ("EOS R6", 5472, 3648),
         ("5D2", 5616, 3744),
         ("5D3", 5760, 3840),
         ("Z5", 6016, 4016),
@@ -1488,12 +1488,12 @@ private enum CameraResolutionReference {
         ("A6700", 6192, 4128),
         ("6D2/EOS RP", 6240, 4160),
         ("5D4/EOS R", 6720, 4480),
-        ("R63", 6960, 4640),
+        ("EOS R63", 6960, 4640),
         ("A7M4", 7008, 4672),
         ("K1/D810", 7360, 4912),
         ("A7R3", 7952, 5304),
         ("S1R2", 8144, 5424),
-        ("R5", 8192, 5464),
+        ("EOS R5", 8192, 5464),
         ("Z7", 8256, 5504),
         ("GFX50", 8256, 6192),
         ("S1R", 8368, 5584),
@@ -2123,11 +2123,15 @@ struct InfoPanelMouseHandler: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let coordinator = context.coordinator
         coordinator.handler = onRightClick
-        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseUp) { [weak coordinator] event in
-            coordinator?.handler()
+        let view = NSView()
+        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseUp) { [weak coordinator, weak view] event in
+            guard let coordinator, let window = view?.window, event.window === window else {
+                return event
+            }
+            coordinator.handler()
             return nil
         }
-        return NSView()
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
