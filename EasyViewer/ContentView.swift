@@ -331,12 +331,12 @@ struct ContentView: View {
         // 镜头型号（在 {Exif} 里）
         let exifLensModel = (exif?["LensModel"] as? String ?? props["LensModel"] as? String)
             .map { trimMetadataText($0.components(separatedBy: "|")[0]) }
-        let hasLensModel = !(exifLensModel ?? "").isEmpty
+        let hasLensModel = !(exifLensModel ?? "").isEmpty && exifLensModel != "----"
         if hasLensModel, let exifLensModel {
             lines.append(InfoItem(label: "镜头型号", value: exifLensModel))
         }
         // 型号缺失时才显示 Adobe XMP 镜头描述与镜头规格。
-        if !hasLensModel, let v = xmpLens.map(trimMetadataText), !v.isEmpty {
+        if !hasLensModel, let v = xmpLens.map(trimMetadataText), !v.isEmpty, v != "----" {
             lines.append(InfoItem(label: "镜头描述", value: v))
         }
         // 镜头ID（在 {ExifAux} 里，可能是 Int 或其他类型）
@@ -1476,9 +1476,12 @@ private enum ExposureMetadata {
 }
 
 // Source: https://zhouhang95.github.io/toolbox/camera-res/index.html
-// 分辨率只能提供候选型号；方括号用于区分推测结果和照片原有元数据。
+// 分辨率只能提供候选型号。
 private enum CameraResolutionReference {
     private static let entries: [(model: String, width: Int, height: Int)] = [
+        ("A7M3(M)", 3936, 2624),
+        ("A7M4(M)", 4608, 3072),
+        ("A7R3(M)", 5168, 3448),
         ("EOS R6", 5472, 3648),
         ("5D2", 5616, 3744),
         ("5D3", 5760, 3840),
@@ -1486,7 +1489,8 @@ private enum CameraResolutionReference {
         ("Z6", 6048, 4024),
         ("ZF/Z63/Z52", 6048, 4032),
         ("A6700", 6192, 4128),
-        ("6D2/EOS RP", 6240, 4160),
+        ("6D2/EOS RP/A7R4(M)", 6240, 4160),
+        ("A7R6(M)", 6528, 4352),
         ("5D4/EOS R", 6720, 4480),
         ("EOS R63", 6960, 4640),
         ("A7M4", 7008, 4672),
@@ -1515,7 +1519,7 @@ private enum CameraResolutionReference {
                   ($0.width == width && $0.height == height)
                       || ($0.width == height && $0.height == width)
               }) else { return nil }
-        return "[\(match.model)]"
+        return match.model
     }
 }
 
