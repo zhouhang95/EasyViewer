@@ -1218,7 +1218,7 @@ struct ContentView: View {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.isRegularFileKey]
         )
-        let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "hif"]
+        let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "avif", "heic", "heif", "hif"]
         return urls.filter { url in
             supportedExtensions.contains(url.pathExtension.lowercased())
                 && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
