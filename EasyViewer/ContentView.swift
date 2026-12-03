@@ -1479,9 +1479,9 @@ private enum ExposureMetadata {
 // 分辨率只能提供候选型号。
 private enum CameraResolutionReference {
     private static let entries: [(model: String, width: Int, height: Int)] = [
-        ("A7M3(M)", 3936, 2624),
-        ("A7M4(M)", 4608, 3072),
-        ("A7R3(M)", 5168, 3448),
+        ("A7M3[C]", 3936, 2624),
+        ("A7M4[C]", 4608, 3072),
+        ("A7R3[C]", 5168, 3448),
         ("EOS R6", 5472, 3648),
         ("5D2", 5616, 3744),
         ("5D3", 5760, 3840),
@@ -1489,8 +1489,8 @@ private enum CameraResolutionReference {
         ("Z6", 6048, 4024),
         ("ZF/Z63/Z52", 6048, 4032),
         ("A6700", 6192, 4128),
-        ("6D2/EOS RP/A7R4(M)", 6240, 4160),
-        ("A7R6(M)", 6528, 4352),
+        ("6D2/EOS RP/A7R4[C]", 6240, 4160),
+        ("A7R6[C]", 6528, 4352),
         ("5D4/EOS R", 6720, 4480),
         ("EOS R63", 6960, 4640),
         ("A7M4", 7008, 4672),
