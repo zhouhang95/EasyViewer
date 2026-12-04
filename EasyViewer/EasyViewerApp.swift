@@ -16,6 +16,16 @@ struct EasyViewerApp: App {
         WindowGroup {
             ContentView()
         }
+        .commands {
+            CommandMenu("功能") {
+                Button("转换当前文件夹图片为 JPG") {
+                    NotificationCenter.default.post(
+                        name: .easyViewerConvertCurrentFolderToJPG,
+                        object: NSApplication.shared.keyWindow
+                    )
+                }
+            }
+        }
     }
 }
 

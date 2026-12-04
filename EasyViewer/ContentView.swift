@@ -12,6 +12,103 @@ import ImageIO
 import Accelerate
 import Vision
 
+extension Notification.Name {
+    static let easyViewerConvertCurrentFolderToJPG = Notification.Name("EasyViewerConvertCurrentFolderToJPG")
+}
+
+/// 同目录图片枚举与 JPG 批量转换共用同一份格式白名单。
+private enum FolderJPGConverter {
+    nonisolated static let supportedExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "avif", "jxl", "heic", "heif", "hif"
+    ]
+
+    struct Summary: Sendable {
+        let converted: Int
+        let skipped: Int
+        let failed: Int
+    }
+
+    struct ConversionError: Error, Sendable {
+        let message: String
+    }
+
+    nonisolated static func convert(in folder: URL) -> Result<Summary, ConversionError> {
+        let manager = FileManager.default
+        let jpegFolder = folder.appendingPathComponent("jpeg", isDirectory: true)
+        do {
+            try manager.createDirectory(at: jpegFolder, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            return .failure(ConversionError(message: "创建 jpeg 文件夹失败：\(error.localizedDescription)"))
+        }
+
+        let sources: [URL]
+        do {
+            let urls = try manager.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+            )
+            sources = urls.filter { url in
+                let ext = url.pathExtension.lowercased()
+                guard FolderJPGConverter.supportedExtensions.contains(ext),
+                      ext != "jpg", ext != "jpeg" else { return false }
+                return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }.sorted { lhs, rhs in
+                lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+            }
+        } catch {
+            return .failure(ConversionError(message: "读取文件夹失败：\(error.localizedDescription)"))
+        }
+
+        var converted = 0
+        var skipped = 0
+        var failed = 0
+        for source in sources {
+            let target = jpegFolder.appendingPathComponent(
+                source.deletingPathExtension().lastPathComponent + ".jpg"
+            )
+            if manager.fileExists(atPath: target.path) {
+                skipped += 1
+                continue
+            }
+            guard let image = orientedCGImage(from: source),
+                  let destination = CGImageDestinationCreateWithURL(
+                      target as CFURL, UTType.jpeg.identifier as CFString, 1, nil
+                  ) else {
+                failed += 1
+                continue
+            }
+            CGImageDestinationAddImage(
+                destination, image,
+                [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
+            )
+            if CGImageDestinationFinalize(destination) {
+                converted += 1
+            } else {
+                try? manager.removeItem(at: target)
+                failed += 1
+            }
+        }
+        return .success(Summary(converted: converted, skipped: skipped, failed: failed))
+    }
+
+    /// 与 HEIF 显示路径一致：按 EXIF 方向取主图，避免转换后照片躺倒。
+    nonisolated private static func orientedCGImage(from url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
+              let width = properties[kCGImagePropertyPixelWidth as String] as? NSNumber,
+              let height = properties[kCGImagePropertyPixelHeight as String] as? NSNumber else {
+            return CGImageSourceCreateImageAtIndex(source, index, nil)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(width.intValue, height.intValue)
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, index, nil)
+    }
+}
+
 struct ContentView: View {
     @MainActor private static var hasWarmedUpFaceDetection = false
 
@@ -34,6 +131,7 @@ struct ContentView: View {
     @State private var resolvedFocusPoints: [CGPoint]?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var hostWindow: NSWindow?
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -97,6 +195,12 @@ struct ContentView: View {
                 loadImage(from: url)
             }
         )
+        .background(WindowAccessor(window: $hostWindow))
+        .onReceive(NotificationCenter.default.publisher(for: .easyViewerConvertCurrentFolderToJPG)) { note in
+            // 多窗口时只处理菜单栏对应的前台窗口。
+            guard (note.object as? NSWindow) === hostWindow else { return }
+            convertCurrentFolderToJPG()
+        }
         .background(
             CommandDeleteHandler(
                 onCommandDelete: { moveCurrentImageToTrash() },
@@ -1203,6 +1307,33 @@ struct ContentView: View {
         }
     }
 
+    /// 菜单栏触发：把当前图片所在文件夹中的非 RAW、非 JPG 图片转成 JPG，存入 jpeg 子文件夹。
+    private func convertCurrentFolderToJPG() {
+        guard let currentURL else {
+            showToast("请先打开一张图片")
+            return
+        }
+        let folder = currentURL.deletingLastPathComponent()
+        Task.detached(priority: .userInitiated) {
+            let result = FolderJPGConverter.convert(in: folder)
+            await MainActor.run {
+                switch result {
+                case .failure(let error):
+                    self.showToast(error.message)
+                case .success(let summary):
+                    if summary.converted == 0, summary.skipped == 0, summary.failed == 0 {
+                        self.showToast("没有需要转换的图片")
+                    } else {
+                        var parts = ["已转换 \(summary.converted) 张到 jpeg 文件夹"]
+                        if summary.skipped > 0 { parts.append("跳过 \(summary.skipped) 张（已存在）") }
+                        if summary.failed > 0 { parts.append("失败 \(summary.failed) 张") }
+                        self.showToast(parts.joined(separator: "，"))
+                    }
+                }
+            }
+        }
+    }
+
     // 枚举同一文件夹下的所有图片，按文件名排序
     private func loadFolder(for url: URL) {
         let dir = url.deletingLastPathComponent()
@@ -1218,9 +1349,8 @@ struct ContentView: View {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.isRegularFileKey]
         )
-        let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "avif", "jxl", "heic", "heif", "hif"]
         return urls.filter { url in
-            supportedExtensions.contains(url.pathExtension.lowercased())
+            FolderJPGConverter.supportedExtensions.contains(url.pathExtension.lowercased())
                 && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }.sorted(by: finderNameOrder)
     }
@@ -2106,6 +2236,37 @@ struct CommandCopyHandler: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.handler = onCommandCopy
         context.coordinator.optionHandler = onOptionCommandCopy
+    }
+}
+
+/// 读取当前视图所在的 NSWindow，用于菜单栏动作只作用于前台窗口。
+struct WindowAccessor: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    final class WindowReadView: NSView {
+        var binding: Binding<NSWindow?>
+
+        init(binding: Binding<NSWindow?>) {
+            self.binding = binding
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            binding.wrappedValue = window
+        }
+    }
+
+    func makeNSView(context: Context) -> WindowReadView {
+        WindowReadView(binding: $window)
+    }
+
+    func updateNSView(_ nsView: WindowReadView, context: Context) {
+        nsView.binding = $window
     }
 }
 
