@@ -72,15 +72,18 @@ private enum FolderJPGConverter {
                 completed += 1
                 progress(completed, sources.count, source.lastPathComponent)
             }
-            let target = jpegFolder.appendingPathComponent(
-                source.deletingPathExtension().lastPathComponent + ".jpg"
-            )
+            let ext = source.pathExtension.lowercased()
+            let isOriginalJPEG = ext == "jpg" || ext == "jpeg"
+            // 原有 JPEG 保留完整文件名（含 .jpeg 后缀）；其它格式统一输出为 .jpg。
+            let targetName = isOriginalJPEG
+                ? source.lastPathComponent
+                : source.deletingPathExtension().lastPathComponent + ".jpg"
+            let target = jpegFolder.appendingPathComponent(targetName)
             if manager.fileExists(atPath: target.path) {
                 skipped += 1
                 continue
             }
-            let ext = source.pathExtension.lowercased()
-            if ext == "jpg" || ext == "jpeg" {
+            if isOriginalJPEG {
                 // 已经是 JPEG，直接复制，避免二次编码损失画质。
                 do {
                     try manager.copyItem(at: source, to: target)
