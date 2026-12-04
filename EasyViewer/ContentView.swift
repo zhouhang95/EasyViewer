@@ -24,6 +24,7 @@ private enum FolderJPGConverter {
 
     struct Summary: Sendable {
         let converted: Int
+        let copied: Int
         let skipped: Int
         let failed: Int
     }
@@ -32,7 +33,10 @@ private enum FolderJPGConverter {
         let message: String
     }
 
-    nonisolated static func convert(in folder: URL) -> Result<Summary, ConversionError> {
+    nonisolated static func convert(
+        in folder: URL,
+        progress: @escaping @Sendable (Int, Int, String) -> Void
+    ) -> Result<Summary, ConversionError> {
         let manager = FileManager.default
         let jpegFolder = folder.appendingPathComponent("jpeg", isDirectory: true)
         do {
@@ -48,8 +52,7 @@ private enum FolderJPGConverter {
             )
             sources = urls.filter { url in
                 let ext = url.pathExtension.lowercased()
-                guard FolderJPGConverter.supportedExtensions.contains(ext),
-                      ext != "jpg", ext != "jpeg" else { return false }
+                guard FolderJPGConverter.supportedExtensions.contains(ext) else { return false }
                 return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }.sorted { lhs, rhs in
                 lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
@@ -58,15 +61,33 @@ private enum FolderJPGConverter {
             return .failure(ConversionError(message: "读取文件夹失败：\(error.localizedDescription)"))
         }
 
+        progress(0, sources.count, "")
+        var completed = 0
         var converted = 0
+        var copied = 0
         var skipped = 0
         var failed = 0
         for source in sources {
+            defer {
+                completed += 1
+                progress(completed, sources.count, source.lastPathComponent)
+            }
             let target = jpegFolder.appendingPathComponent(
                 source.deletingPathExtension().lastPathComponent + ".jpg"
             )
             if manager.fileExists(atPath: target.path) {
                 skipped += 1
+                continue
+            }
+            let ext = source.pathExtension.lowercased()
+            if ext == "jpg" || ext == "jpeg" {
+                // 已经是 JPEG，直接复制，避免二次编码损失画质。
+                do {
+                    try manager.copyItem(at: source, to: target)
+                    copied += 1
+                } catch {
+                    failed += 1
+                }
                 continue
             }
             guard let image = orientedCGImage(from: source),
@@ -87,7 +108,7 @@ private enum FolderJPGConverter {
                 failed += 1
             }
         }
-        return .success(Summary(converted: converted, skipped: skipped, failed: failed))
+        return .success(Summary(converted: converted, copied: copied, skipped: skipped, failed: failed))
     }
 
     /// 与 HEIF 显示路径一致：按 EXIF 方向取主图，避免转换后照片躺倒。
@@ -131,6 +152,12 @@ struct ContentView: View {
     @State private var resolvedFocusPoints: [CGPoint]?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var showsConversionDialog = false
+    @State private var conversionCompleted = 0
+    @State private var conversionTotal = 0
+    @State private var conversionCurrentName = ""
+    @State private var conversionResultMessage: String?
+    @State private var conversionErrorMessage: String?
     @State private var hostWindow: NSWindow?
     @FocusState private var isFocused: Bool
 
@@ -285,6 +312,33 @@ struct ContentView: View {
         .onOpenURL { url in
             loadImage(from: url)
         }
+        .sheet(isPresented: $showsConversionDialog) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("转换图片为 JPG")
+                    .font(.headline)
+                if let conversionErrorMessage {
+                    Text(conversionErrorMessage)
+                        .foregroundStyle(.red)
+                } else if let conversionResultMessage {
+                    Text(conversionResultMessage)
+                } else {
+                    Text(conversionTotal == 0 ? "准备转换…" : "正在处理：\(conversionCurrentName)")
+                    ProgressView(value: Double(conversionCompleted), total: Double(max(conversionTotal, 1)))
+                    Text("\(conversionCompleted) / \(conversionTotal)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button("确认") { showsConversionDialog = false }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(conversionResultMessage == nil && conversionErrorMessage == nil)
+                }
+            }
+            .padding(20)
+            .frame(width: 380)
+        }
+        .interactiveDismissDisabled(conversionResultMessage == nil && conversionErrorMessage == nil)
         .navigationTitle(windowTitle)
     }
 
@@ -1307,27 +1361,44 @@ struct ContentView: View {
         }
     }
 
-    /// 菜单栏触发：把当前图片所在文件夹中的非 RAW、非 JPG 图片转成 JPG，存入 jpeg 子文件夹。
+    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JPG 存入 jpeg 子文件夹；
+    /// 非 JPG 转换，已有 JPG/JPEG 直接复制，RAW 不在白名单中因此跳过。
     private func convertCurrentFolderToJPG() {
         guard let currentURL else {
             showToast("请先打开一张图片")
             return
         }
+        conversionCompleted = 0
+        conversionTotal = 0
+        conversionCurrentName = ""
+        conversionResultMessage = nil
+        conversionErrorMessage = nil
+        showsConversionDialog = true
+
         let folder = currentURL.deletingLastPathComponent()
         Task.detached(priority: .userInitiated) {
-            let result = FolderJPGConverter.convert(in: folder)
+            let result = FolderJPGConverter.convert(in: folder) { completed, total, name in
+                Task { @MainActor in
+                    self.conversionCompleted = completed
+                    self.conversionTotal = total
+                    self.conversionCurrentName = name
+                }
+            }
             await MainActor.run {
                 switch result {
                 case .failure(let error):
-                    self.showToast(error.message)
+                    self.conversionErrorMessage = error.message
                 case .success(let summary):
-                    if summary.converted == 0, summary.skipped == 0, summary.failed == 0 {
-                        self.showToast("没有需要转换的图片")
+                    if summary.converted == 0, summary.copied == 0,
+                       summary.skipped == 0, summary.failed == 0 {
+                        self.conversionResultMessage = "没有需要处理的图片"
                     } else {
-                        var parts = ["已转换 \(summary.converted) 张到 jpeg 文件夹"]
+                        var parts: [String] = []
+                        if summary.converted > 0 { parts.append("已转换 \(summary.converted) 张") }
+                        if summary.copied > 0 { parts.append("直接复制 \(summary.copied) 张") }
                         if summary.skipped > 0 { parts.append("跳过 \(summary.skipped) 张（已存在）") }
                         if summary.failed > 0 { parts.append("失败 \(summary.failed) 张") }
-                        self.showToast(parts.joined(separator: "，"))
+                        self.conversionResultMessage = parts.joined(separator: "，") + "（jpeg 文件夹）"
                     }
                 }
             }
