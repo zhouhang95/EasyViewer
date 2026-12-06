@@ -778,8 +778,9 @@ struct ContentView: View {
         let request = VNDetectFaceRectanglesRequest()
         guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil else { return nil }
 
-        let face = request.results?.min {
-            abs($0.boundingBox.midX - 0.5) < abs($1.boundingBox.midX - 0.5)
+        // 多张脸时取置信度最高的，而不是最靠近画面中心的那张。
+        let face = request.results?.max {
+            $0.confidence < $1.confidence
         }
         guard let bounds = face?.boundingBox else { return nil }
         // Vision 的原点在左下，现有对焦点坐标的原点在左上。
