@@ -24,6 +24,12 @@ struct EasyViewerApp: App {
                         object: NSApplication.shared.keyWindow
                     )
                 }
+                Button("转换当前文件夹图片为 JXL") {
+                    NotificationCenter.default.post(
+                        name: .easyViewerConvertCurrentFolderToJXL,
+                        object: NSApplication.shared.keyWindow
+                    )
+                }
             }
         }
     }

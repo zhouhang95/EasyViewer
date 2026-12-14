@@ -14,6 +14,35 @@ import Vision
 
 extension Notification.Name {
     static let easyViewerConvertCurrentFolderToJPG = Notification.Name("EasyViewerConvertCurrentFolderToJPG")
+    static let easyViewerConvertCurrentFolderToJXL = Notification.Name("EasyViewerConvertCurrentFolderToJXL")
+}
+
+/// 转换过程的取消令牌：主线程设置取消，后台逐张检查并终止当前编码器。
+nonisolated final class ConversionCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let process = activeProcess
+        lock.unlock()
+        if process?.isRunning == true { process?.terminate() }
+    }
+
+    func setActiveProcess(_ process: Process?) {
+        lock.lock()
+        activeProcess = process
+        lock.unlock()
+        if cancelled, process?.isRunning == true { process?.terminate() }
+    }
 }
 
 /// 同目录图片枚举与 JPG 批量转换共用同一份格式白名单。
@@ -35,7 +64,8 @@ private enum FolderJPGConverter {
 
     nonisolated static func convert(
         in folder: URL,
-        progress: @escaping @Sendable (Int, Int, String) -> Void
+        progress: @escaping @Sendable (Int, Int, String) -> Void,
+        cancellation: ConversionCancellation
     ) -> Result<Summary, ConversionError> {
         let manager = FileManager.default
         let jpegFolder = folder.appendingPathComponent("jpeg", isDirectory: true)
@@ -68,6 +98,7 @@ private enum FolderJPGConverter {
         var skipped = 0
         var failed = 0
         for source in sources {
+            if cancellation.isCancelled { break }
             defer {
                 completed += 1
                 progress(completed, sources.count, source.lastPathComponent)
@@ -115,7 +146,7 @@ private enum FolderJPGConverter {
     }
 
     /// 与 HEIF 显示路径一致：按 EXIF 方向取主图，避免转换后照片躺倒。
-    nonisolated private static func orientedCGImage(from url: URL) -> CGImage? {
+    nonisolated static func orientedCGImage(from url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let index = CGImageSourceGetPrimaryImageIndex(source)
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
@@ -130,6 +161,157 @@ private enum FolderJPGConverter {
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(source, index, nil)
+    }
+}
+
+/// 使用 libjxl 的 cjxl 把同目录图片转为 JXL，输出到 jxl 子文件夹。
+private enum FolderJXLConverter {
+    typealias Summary = FolderJPGConverter.Summary
+    typealias ConversionError = FolderJPGConverter.ConversionError
+
+    nonisolated private static let outputFolderName = "jxl"
+    nonisolated private static let encoderCandidates = [
+        "/Users/zhouhang/.local/jxl/bin/cjxl",
+        "/opt/homebrew/bin/cjxl",
+        "/usr/local/bin/cjxl"
+    ]
+
+    nonisolated static func convert(
+        in folder: URL,
+        progress: @escaping @Sendable (Int, Int, String) -> Void,
+        cancellation: ConversionCancellation
+    ) -> Result<Summary, ConversionError> {
+        guard let encoder = encoderCandidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }) else {
+            return .failure(ConversionError(message: "找不到 cjxl 编码器（libjxl）"))
+        }
+
+        let manager = FileManager.default
+        let jxlFolder = folder.appendingPathComponent(outputFolderName, isDirectory: true)
+        do {
+            try manager.createDirectory(at: jxlFolder, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            return .failure(ConversionError(message: "创建 jxl 文件夹失败：\(error.localizedDescription)"))
+        }
+
+        let sources: [URL]
+        do {
+            let urls = try manager.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+            )
+            sources = urls.filter { url in
+                let ext = url.pathExtension.lowercased()
+                guard FolderJPGConverter.supportedExtensions.contains(ext) else { return false }
+                return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }.sorted { lhs, rhs in
+                lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+            }
+        } catch {
+            return .failure(ConversionError(message: "读取文件夹失败：\(error.localizedDescription)"))
+        }
+
+        progress(0, sources.count, "")
+        var completed = 0
+        var converted = 0
+        var copied = 0
+        var skipped = 0
+        var failed = 0
+        for source in sources {
+            if cancellation.isCancelled { break }
+            defer {
+                completed += 1
+                progress(completed, sources.count, source.lastPathComponent)
+            }
+            let ext = source.pathExtension.lowercased()
+            let isOriginalJXL = ext == "jxl"
+            let targetName = isOriginalJXL
+                ? source.lastPathComponent
+                : source.deletingPathExtension().lastPathComponent + ".jxl"
+            let target = jxlFolder.appendingPathComponent(targetName)
+            if manager.fileExists(atPath: target.path) {
+                skipped += 1
+                continue
+            }
+            if isOriginalJXL {
+                do {
+                    try manager.copyItem(at: source, to: target)
+                    copied += 1
+                } catch {
+                    failed += 1
+                }
+                continue
+            }
+
+            let ok: Bool
+            if ext == "jpg" || ext == "jpeg" {
+                // cjxl 对 JPEG 输入默认做无损比特流转码，显式指定避免版本差异。
+                ok = run(encoder: encoder, input: source, output: target, jpeg: true, cancellation: cancellation)
+            } else if let png = pngData(from: source) {
+                // cjxl 不接受 WebP/AVIF/HEIF，先用 ImageIO 转成应用过 EXIF 方向的 PNG。
+                let temporary = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+                do {
+                    try png.write(to: temporary)
+                    ok = run(encoder: encoder, input: temporary, output: target, jpeg: false, cancellation: cancellation)
+                    try? manager.removeItem(at: temporary)
+                } catch {
+                    try? manager.removeItem(at: temporary)
+                    ok = false
+                }
+            } else {
+                ok = false
+            }
+            if cancellation.isCancelled {
+                try? manager.removeItem(at: target)
+                break
+            }
+            if ok {
+                converted += 1
+            } else {
+                try? manager.removeItem(at: target)
+                failed += 1
+            }
+        }
+        return .success(Summary(converted: converted, copied: copied, skipped: skipped, failed: failed))
+    }
+
+    nonisolated private static func run(
+        encoder: String, input: URL, output: URL, jpeg: Bool,
+        cancellation: ConversionCancellation
+    ) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: encoder)
+        var arguments = [input.path, output.path, "--quiet"]
+        if jpeg {
+            arguments += ["--lossless_jpeg=1", "-d", "0"]
+        } else {
+            arguments += ["-d", "1"]
+        }
+        process.arguments = arguments
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+        cancellation.setActiveProcess(process)
+        defer { cancellation.setActiveProcess(nil) }
+        do {
+            try process.run()
+            if cancellation.isCancelled, process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        } catch {
+            return false
+        }
+        return !cancellation.isCancelled && process.terminationStatus == 0
+    }
+
+    nonisolated private static func pngData(from url: URL) -> Data? {
+        guard let image = FolderJPGConverter.orientedCGImage(from: url) else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data as CFMutableData, UTType.png.identifier as CFString, 1, nil
+        ) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
     }
 }
 
@@ -156,6 +338,11 @@ struct ContentView: View {
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var showsConversionDialog = false
+    @State private var conversionDialogTitle = "转换图片为 JPG"
+    @State private var conversionToken: ConversionCancellation?
+    @State private var conversionCancelling = false
+    @State private var conversionElapsed: TimeInterval = 0
+    @State private var conversionTimerTask: Task<Void, Never>?
     @State private var conversionCompleted = 0
     @State private var conversionTotal = 0
     @State private var conversionCurrentName = ""
@@ -230,6 +417,10 @@ struct ContentView: View {
             // 多窗口时只处理菜单栏对应的前台窗口。
             guard (note.object as? NSWindow) === hostWindow else { return }
             convertCurrentFolderToJPG()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .easyViewerConvertCurrentFolderToJXL)) { note in
+            guard (note.object as? NSWindow) === hostWindow else { return }
+            convertCurrentFolderToJXL()
         }
         .background(
             CommandDeleteHandler(
@@ -306,7 +497,14 @@ struct ContentView: View {
             return .handled
         }
         .onKeyPress(.escape) {
-            NSApplication.shared.terminate(nil)
+            if showsConversionDialog {
+                if conversionResultMessage == nil && conversionErrorMessage == nil {
+                    conversionCancelling = true
+                    conversionToken?.cancel()
+                }
+            } else {
+                NSApplication.shared.terminate(nil)
+            }
             return .handled
         }
         .onAppear {
@@ -317,7 +515,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showsConversionDialog) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("转换图片为 JPG")
+                Text(conversionDialogTitle)
                     .font(.headline)
                 if let conversionErrorMessage {
                     Text(conversionErrorMessage)
@@ -325,14 +523,29 @@ struct ContentView: View {
                 } else if let conversionResultMessage {
                     Text(conversionResultMessage)
                 } else {
-                    Text(conversionTotal == 0 ? "准备转换…" : "正在处理：\(conversionCurrentName)")
+                    Text(conversionCancelling
+                         ? "正在取消…"
+                         : (conversionTotal == 0 ? "准备转换…" : "正在处理：\(conversionCurrentName)"))
                     ProgressView(value: Double(conversionCompleted), total: Double(max(conversionTotal, 1)))
                     Text("\(conversionCompleted) / \(conversionTotal)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    HStack {
+                        Text("已用 \(formattedDuration(conversionElapsed))")
+                        Spacer()
+                        Text("预计总 \(conversionEstimateText)")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 HStack {
                     Spacer()
+                    if conversionResultMessage == nil && conversionErrorMessage == nil {
+                        Button("取消") {
+                            conversionCancelling = true
+                            conversionToken?.cancel()
+                        }
+                    }
                     Button("确认") { showsConversionDialog = false }
                         .keyboardShortcut(.defaultAction)
                         .disabled(conversionResultMessage == nil && conversionErrorMessage == nil)
@@ -1365,6 +1578,67 @@ struct ContentView: View {
         }
     }
 
+    private func startConversionTimer() {
+        conversionTimerTask?.cancel()
+        conversionElapsed = 0
+        let started = Date()
+        conversionTimerTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                conversionElapsed = Date().timeIntervalSince(started)
+            }
+        }
+    }
+
+    private func stopConversionTimer() {
+        conversionTimerTask?.cancel()
+        conversionTimerTask = nil
+    }
+
+    private var conversionEstimateText: String {
+        guard conversionTotal > 0, conversionCompleted > 0, conversionElapsed > 0 else {
+            return "--:--"
+        }
+        let estimate = conversionElapsed / Double(conversionCompleted) * Double(conversionTotal)
+        return formattedDuration(estimate)
+    }
+
+    private func formattedDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.up)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+            : String(format: "%02d:%02d", minutes, secs)
+    }
+
+    private func applyConversionSummary(
+        _ summary: FolderJPGConverter.Summary, folderName: String, cancelled: Bool = false
+    ) {
+        conversionCancelling = false
+        stopConversionTimer()
+        if cancelled {
+            let done = summary.converted + summary.copied
+            conversionResultMessage = done == 0
+                ? "已取消，未处理图片"
+                : "已取消，此前完成 \(done) 张（\(folderName) 文件夹）"
+            return
+        }
+        if summary.converted == 0, summary.copied == 0,
+           summary.skipped == 0, summary.failed == 0 {
+            conversionResultMessage = "没有需要处理的图片"
+        } else {
+            var parts: [String] = []
+            if summary.converted > 0 { parts.append("已转换 \(summary.converted) 张") }
+            if summary.copied > 0 { parts.append("直接复制 \(summary.copied) 张") }
+            if summary.skipped > 0 { parts.append("跳过 \(summary.skipped) 张（已存在）") }
+            if summary.failed > 0 { parts.append("失败 \(summary.failed) 张") }
+            conversionResultMessage = parts.joined(separator: "，") + "（\(folderName) 文件夹）"
+        }
+    }
+
     /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JPG 存入 jpeg 子文件夹；
     /// 非 JPG 转换，已有 JPG/JPEG 直接复制，RAW 不在白名单中因此跳过。
     private func convertCurrentFolderToJPG() {
@@ -1372,38 +1646,76 @@ struct ContentView: View {
             showToast("请先打开一张图片")
             return
         }
+        conversionDialogTitle = "转换图片为 JPG"
         conversionCompleted = 0
         conversionTotal = 0
         conversionCurrentName = ""
         conversionResultMessage = nil
         conversionErrorMessage = nil
+        conversionCancelling = false
+        let token = ConversionCancellation()
+        conversionToken = token
+        startConversionTimer()
         showsConversionDialog = true
 
         let folder = currentURL.deletingLastPathComponent()
         Task.detached(priority: .userInitiated) {
-            let result = FolderJPGConverter.convert(in: folder) { completed, total, name in
+            let result = FolderJPGConverter.convert(in: folder, progress: { completed, total, name in
                 Task { @MainActor in
                     self.conversionCompleted = completed
                     self.conversionTotal = total
                     self.conversionCurrentName = name
                 }
-            }
+            }, cancellation: token)
             await MainActor.run {
                 switch result {
                 case .failure(let error):
+                    self.conversionCancelling = false
+                    self.stopConversionTimer()
                     self.conversionErrorMessage = error.message
                 case .success(let summary):
-                    if summary.converted == 0, summary.copied == 0,
-                       summary.skipped == 0, summary.failed == 0 {
-                        self.conversionResultMessage = "没有需要处理的图片"
-                    } else {
-                        var parts: [String] = []
-                        if summary.converted > 0 { parts.append("已转换 \(summary.converted) 张") }
-                        if summary.copied > 0 { parts.append("直接复制 \(summary.copied) 张") }
-                        if summary.skipped > 0 { parts.append("跳过 \(summary.skipped) 张（已存在）") }
-                        if summary.failed > 0 { parts.append("失败 \(summary.failed) 张") }
-                        self.conversionResultMessage = parts.joined(separator: "，") + "（jpeg 文件夹）"
-                    }
+                    self.applyConversionSummary(summary, folderName: "jpeg", cancelled: token.isCancelled)
+                }
+            }
+        }
+    }
+
+    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JXL 存入 jxl 子文件夹；
+    /// 已有 JXL 直接复制，JPEG 走 cjxl 无损转码，其它格式经 PNG 中转后编码。
+    private func convertCurrentFolderToJXL() {
+        guard let currentURL else {
+            showToast("请先打开一张图片")
+            return
+        }
+        conversionDialogTitle = "转换图片为 JXL"
+        conversionCompleted = 0
+        conversionTotal = 0
+        conversionCurrentName = ""
+        conversionResultMessage = nil
+        conversionErrorMessage = nil
+        conversionCancelling = false
+        let token = ConversionCancellation()
+        conversionToken = token
+        startConversionTimer()
+        showsConversionDialog = true
+
+        let folder = currentURL.deletingLastPathComponent()
+        Task.detached(priority: .userInitiated) {
+            let result = FolderJXLConverter.convert(in: folder, progress: { completed, total, name in
+                Task { @MainActor in
+                    self.conversionCompleted = completed
+                    self.conversionTotal = total
+                    self.conversionCurrentName = name
+                }
+            }, cancellation: token)
+            await MainActor.run {
+                switch result {
+                case .failure(let error):
+                    self.conversionCancelling = false
+                    self.stopConversionTimer()
+                    self.conversionErrorMessage = error.message
+                case .success(let summary):
+                    self.applyConversionSummary(summary, folderName: "jxl", cancelled: token.isCancelled)
                 }
             }
         }
