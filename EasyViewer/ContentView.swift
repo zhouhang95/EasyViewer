@@ -17,11 +17,11 @@ extension Notification.Name {
     static let easyViewerConvertCurrentFolderToJXL = Notification.Name("EasyViewerConvertCurrentFolderToJXL")
 }
 
-/// 转换过程的取消令牌：主线程设置取消，后台逐张检查并终止当前编码器。
+/// 转换过程的取消令牌：主线程设置取消，后台逐张检查并终止全部编码器。
 nonisolated final class ConversionCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var activeProcess: Process?
+    private var processes: [ObjectIdentifier: Process] = [:]
 
     var isCancelled: Bool {
         lock.lock()
@@ -32,16 +32,65 @@ nonisolated final class ConversionCancellation: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let process = activeProcess
+        let running = Array(processes.values)
         lock.unlock()
-        if process?.isRunning == true { process?.terminate() }
+        for process in running where process.isRunning { process.terminate() }
     }
 
-    func setActiveProcess(_ process: Process?) {
+    func register(_ process: Process) {
         lock.lock()
-        activeProcess = process
+        processes[ObjectIdentifier(process)] = process
+        let shouldStop = cancelled
         lock.unlock()
-        if cancelled, process?.isRunning == true { process?.terminate() }
+        if shouldStop, process.isRunning { process.terminate() }
+    }
+
+    func unregister(_ process: Process) {
+        lock.lock()
+        processes.removeValue(forKey: ObjectIdentifier(process))
+        lock.unlock()
+    }
+}
+
+/// 并发转换的计数与进度上报，锁内上报保证进度单调递增。
+private nonisolated final class ConversionStats: @unchecked Sendable {
+    enum Outcome {
+        case converted, copied, skipped, failed
+    }
+
+    private let lock = NSLock()
+    private let total: Int
+    private let progress: @Sendable (Int, Int, String) -> Void
+    private var completed = 0
+    private var converted = 0
+    private var copied = 0
+    private var skipped = 0
+    private var failed = 0
+
+    init(total: Int, progress: @escaping @Sendable (Int, Int, String) -> Void) {
+        self.total = total
+        self.progress = progress
+    }
+
+    func finish(name: String, outcome: Outcome) {
+        lock.lock()
+        switch outcome {
+        case .converted: converted += 1
+        case .copied: copied += 1
+        case .skipped: skipped += 1
+        case .failed: failed += 1
+        }
+        completed += 1
+        progress(completed, total, name)
+        lock.unlock()
+    }
+
+    func snapshot() -> FolderJPGConverter.Summary {
+        lock.lock()
+        defer { lock.unlock() }
+        return FolderJPGConverter.Summary(
+            converted: converted, copied: copied, skipped: skipped, failed: failed
+        )
     }
 }
 
@@ -92,17 +141,11 @@ private enum FolderJPGConverter {
         }
 
         progress(0, sources.count, "")
-        var completed = 0
-        var converted = 0
-        var copied = 0
-        var skipped = 0
-        var failed = 0
-        for source in sources {
-            if cancellation.isCancelled { break }
-            defer {
-                completed += 1
-                progress(completed, sources.count, source.lastPathComponent)
-            }
+        let stats = ConversionStats(total: sources.count, progress: progress)
+        DispatchQueue.concurrentPerform(iterations: sources.count) { index in
+            guard !cancellation.isCancelled else { return }
+            let fm = FileManager.default
+            let source = sources[index]
             let ext = source.pathExtension.lowercased()
             let isOriginalJPEG = ext == "jpg" || ext == "jpeg"
             // 原有 JPEG 保留完整文件名（含 .jpeg 后缀）；其它格式统一输出为 .jpg。
@@ -110,39 +153,39 @@ private enum FolderJPGConverter {
                 ? source.lastPathComponent
                 : source.deletingPathExtension().lastPathComponent + ".jpg"
             let target = jpegFolder.appendingPathComponent(targetName)
-            if manager.fileExists(atPath: target.path) {
-                skipped += 1
-                continue
+            if fm.fileExists(atPath: target.path) {
+                stats.finish(name: source.lastPathComponent, outcome: .skipped)
+                return
             }
             if isOriginalJPEG {
                 // 已经是 JPEG，直接复制，避免二次编码损失画质。
                 do {
-                    try manager.copyItem(at: source, to: target)
-                    copied += 1
+                    try fm.copyItem(at: source, to: target)
+                    stats.finish(name: source.lastPathComponent, outcome: .copied)
                 } catch {
-                    failed += 1
+                    stats.finish(name: source.lastPathComponent, outcome: .failed)
                 }
-                continue
+                return
             }
             guard let image = orientedCGImage(from: source),
                   let destination = CGImageDestinationCreateWithURL(
                       target as CFURL, UTType.jpeg.identifier as CFString, 1, nil
                   ) else {
-                failed += 1
-                continue
+                stats.finish(name: source.lastPathComponent, outcome: .failed)
+                return
             }
             CGImageDestinationAddImage(
                 destination, image,
                 [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
             )
             if CGImageDestinationFinalize(destination) {
-                converted += 1
+                stats.finish(name: source.lastPathComponent, outcome: .converted)
             } else {
-                try? manager.removeItem(at: target)
-                failed += 1
+                try? fm.removeItem(at: target)
+                stats.finish(name: source.lastPathComponent, outcome: .failed)
             }
         }
-        return .success(Summary(converted: converted, copied: copied, skipped: skipped, failed: failed))
+        return .success(stats.snapshot())
     }
 
     /// 与 HEIF 显示路径一致：按 EXIF 方向取主图，避免转换后照片躺倒。
@@ -212,35 +255,34 @@ private enum FolderJXLConverter {
         }
 
         progress(0, sources.count, "")
-        var completed = 0
-        var converted = 0
-        var copied = 0
-        var skipped = 0
-        var failed = 0
-        for source in sources {
-            if cancellation.isCancelled { break }
-            defer {
-                completed += 1
-                progress(completed, sources.count, source.lastPathComponent)
-            }
+        let stats = ConversionStats(total: sources.count, progress: progress)
+        // 每个 cjxl 只占 1 线程，进程数限制在核心数以内，避免多进程互相抢核。
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        let semaphore = DispatchSemaphore(value: workerCount)
+        DispatchQueue.concurrentPerform(iterations: sources.count) { index in
+            semaphore.wait()
+            defer { semaphore.signal() }
+            guard !cancellation.isCancelled else { return }
+            let fm = FileManager.default
+            let source = sources[index]
             let ext = source.pathExtension.lowercased()
             let isOriginalJXL = ext == "jxl"
             let targetName = isOriginalJXL
                 ? source.lastPathComponent
                 : source.deletingPathExtension().lastPathComponent + ".jxl"
             let target = jxlFolder.appendingPathComponent(targetName)
-            if manager.fileExists(atPath: target.path) {
-                skipped += 1
-                continue
+            if fm.fileExists(atPath: target.path) {
+                stats.finish(name: source.lastPathComponent, outcome: .skipped)
+                return
             }
             if isOriginalJXL {
                 do {
-                    try manager.copyItem(at: source, to: target)
-                    copied += 1
+                    try fm.copyItem(at: source, to: target)
+                    stats.finish(name: source.lastPathComponent, outcome: .copied)
                 } catch {
-                    failed += 1
+                    stats.finish(name: source.lastPathComponent, outcome: .failed)
                 }
-                continue
+                return
             }
 
             let ok: Bool
@@ -249,30 +291,30 @@ private enum FolderJXLConverter {
                 ok = run(encoder: encoder, input: source, output: target, jpeg: true, cancellation: cancellation)
             } else if let png = pngData(from: source) {
                 // cjxl 不接受 WebP/AVIF/HEIF，先用 ImageIO 转成应用过 EXIF 方向的 PNG。
-                let temporary = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+                let temporary = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
                 do {
                     try png.write(to: temporary)
                     ok = run(encoder: encoder, input: temporary, output: target, jpeg: false, cancellation: cancellation)
-                    try? manager.removeItem(at: temporary)
+                    try? fm.removeItem(at: temporary)
                 } catch {
-                    try? manager.removeItem(at: temporary)
+                    try? fm.removeItem(at: temporary)
                     ok = false
                 }
             } else {
                 ok = false
             }
             if cancellation.isCancelled {
-                try? manager.removeItem(at: target)
-                break
+                try? fm.removeItem(at: target)
+                return
             }
             if ok {
-                converted += 1
+                stats.finish(name: source.lastPathComponent, outcome: .converted)
             } else {
-                try? manager.removeItem(at: target)
-                failed += 1
+                try? fm.removeItem(at: target)
+                stats.finish(name: source.lastPathComponent, outcome: .failed)
             }
         }
-        return .success(Summary(converted: converted, copied: copied, skipped: skipped, failed: failed))
+        return .success(stats.snapshot())
     }
 
     nonisolated private static func run(
@@ -281,7 +323,7 @@ private enum FolderJXLConverter {
     ) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: encoder)
-        var arguments = [input.path, output.path, "--quiet"]
+        var arguments = [input.path, output.path, "--quiet", "--num_threads=1"]
         if jpeg {
             arguments += ["--lossless_jpeg=1", "-d", "0"]
         } else {
@@ -291,8 +333,8 @@ private enum FolderJXLConverter {
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
         process.standardError = outputPipe
-        cancellation.setActiveProcess(process)
-        defer { cancellation.setActiveProcess(nil) }
+        cancellation.register(process)
+        defer { cancellation.unregister(process) }
         do {
             try process.run()
             if cancellation.isCancelled, process.isRunning { process.terminate() }
