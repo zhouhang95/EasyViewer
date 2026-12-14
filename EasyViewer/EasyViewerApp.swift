@@ -24,9 +24,9 @@ struct EasyViewerApp: App {
                         object: NSApplication.shared.keyWindow
                     )
                 }
-                Button("转换当前文件夹图片为 JXL") {
+                Button("转换当前文件夹图片为 HEIC") {
                     NotificationCenter.default.post(
-                        name: .easyViewerConvertCurrentFolderToJXL,
+                        name: .easyViewerConvertCurrentFolderToHEIC,
                         object: NSApplication.shared.keyWindow
                     )
                 }

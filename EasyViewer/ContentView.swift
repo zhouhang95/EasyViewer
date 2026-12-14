@@ -14,14 +14,13 @@ import Vision
 
 extension Notification.Name {
     static let easyViewerConvertCurrentFolderToJPG = Notification.Name("EasyViewerConvertCurrentFolderToJPG")
-    static let easyViewerConvertCurrentFolderToJXL = Notification.Name("EasyViewerConvertCurrentFolderToJXL")
+    static let easyViewerConvertCurrentFolderToHEIC = Notification.Name("EasyViewerConvertCurrentFolderToHEIC")
 }
 
-/// 转换过程的取消令牌：主线程设置取消，后台逐张检查并终止全部编码器。
+/// 转换过程的取消令牌：主线程设置取消，后台逐张检查后停止后续处理。
 nonisolated final class ConversionCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var processes: [ObjectIdentifier: Process] = [:]
 
     var isCancelled: Bool {
         lock.lock()
@@ -32,22 +31,6 @@ nonisolated final class ConversionCancellation: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let running = Array(processes.values)
-        lock.unlock()
-        for process in running where process.isRunning { process.terminate() }
-    }
-
-    func register(_ process: Process) {
-        lock.lock()
-        processes[ObjectIdentifier(process)] = process
-        let shouldStop = cancelled
-        lock.unlock()
-        if shouldStop, process.isRunning { process.terminate() }
-    }
-
-    func unregister(_ process: Process) {
-        lock.lock()
-        processes.removeValue(forKey: ObjectIdentifier(process))
         lock.unlock()
     }
 }
@@ -207,35 +190,25 @@ private enum FolderJPGConverter {
     }
 }
 
-/// 使用 libjxl 的 cjxl 把同目录图片转为 JXL，输出到 jxl 子文件夹。
-private enum FolderJXLConverter {
+/// 使用 ImageIO 把同目录图片转为 HEIC，输出到 heic 子文件夹。
+private enum FolderHEICConverter {
     typealias Summary = FolderJPGConverter.Summary
     typealias ConversionError = FolderJPGConverter.ConversionError
 
-    nonisolated private static let outputFolderName = "jxl"
-    nonisolated private static let encoderCandidates = [
-        "/Users/zhouhang/.local/jxl/bin/cjxl",
-        "/opt/homebrew/bin/cjxl",
-        "/usr/local/bin/cjxl"
-    ]
+    nonisolated private static let outputFolderName = "heic"
+    nonisolated private static let heifExtensions: Set<String> = ["heic", "heif", "hif"]
 
     nonisolated static func convert(
         in folder: URL,
         progress: @escaping @Sendable (Int, Int, String) -> Void,
         cancellation: ConversionCancellation
     ) -> Result<Summary, ConversionError> {
-        guard let encoder = encoderCandidates.first(where: {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }) else {
-            return .failure(ConversionError(message: "找不到 cjxl 编码器（libjxl）"))
-        }
-
         let manager = FileManager.default
-        let jxlFolder = folder.appendingPathComponent(outputFolderName, isDirectory: true)
+        let heifFolder = folder.appendingPathComponent(outputFolderName, isDirectory: true)
         do {
-            try manager.createDirectory(at: jxlFolder, withIntermediateDirectories: true, attributes: nil)
+            try manager.createDirectory(at: heifFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            return .failure(ConversionError(message: "创建 jxl 文件夹失败：\(error.localizedDescription)"))
+            return .failure(ConversionError(message: "创建 heic 文件夹失败：\(error.localizedDescription)"))
         }
 
         let sources: [URL]
@@ -256,26 +229,21 @@ private enum FolderJXLConverter {
 
         progress(0, sources.count, "")
         let stats = ConversionStats(total: sources.count, progress: progress)
-        // 每个 cjxl 只占 1 线程，进程数限制在核心数以内，避免多进程互相抢核。
-        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
-        let semaphore = DispatchSemaphore(value: workerCount)
         DispatchQueue.concurrentPerform(iterations: sources.count) { index in
-            semaphore.wait()
-            defer { semaphore.signal() }
             guard !cancellation.isCancelled else { return }
             let fm = FileManager.default
             let source = sources[index]
             let ext = source.pathExtension.lowercased()
-            let isOriginalJXL = ext == "jxl"
-            let targetName = isOriginalJXL
+            let isOriginalHEIF = heifExtensions.contains(ext)
+            let targetName = isOriginalHEIF
                 ? source.lastPathComponent
-                : source.deletingPathExtension().lastPathComponent + ".jxl"
-            let target = jxlFolder.appendingPathComponent(targetName)
+                : source.deletingPathExtension().lastPathComponent + ".heic"
+            let target = heifFolder.appendingPathComponent(targetName)
             if fm.fileExists(atPath: target.path) {
                 stats.finish(name: source.lastPathComponent, outcome: .skipped)
                 return
             }
-            if isOriginalJXL {
+            if isOriginalHEIF {
                 do {
                     try fm.copyItem(at: source, to: target)
                     stats.finish(name: source.lastPathComponent, outcome: .copied)
@@ -284,30 +252,18 @@ private enum FolderJXLConverter {
                 }
                 return
             }
-
-            let ok: Bool
-            if ext == "jpg" || ext == "jpeg" {
-                // cjxl 对 JPEG 输入默认做无损比特流转码，显式指定避免版本差异。
-                ok = run(encoder: encoder, input: source, output: target, jpeg: true, cancellation: cancellation)
-            } else if let png = pngData(from: source) {
-                // cjxl 不接受 WebP/AVIF/HEIF，先用 ImageIO 转成应用过 EXIF 方向的 PNG。
-                let temporary = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-                do {
-                    try png.write(to: temporary)
-                    ok = run(encoder: encoder, input: temporary, output: target, jpeg: false, cancellation: cancellation)
-                    try? fm.removeItem(at: temporary)
-                } catch {
-                    try? fm.removeItem(at: temporary)
-                    ok = false
-                }
-            } else {
-                ok = false
-            }
-            if cancellation.isCancelled {
-                try? fm.removeItem(at: target)
+            guard let image = FolderJPGConverter.orientedCGImage(from: source),
+                  let destination = CGImageDestinationCreateWithURL(
+                      target as CFURL, UTType.heic.identifier as CFString, 1, nil
+                  ) else {
+                stats.finish(name: source.lastPathComponent, outcome: .failed)
                 return
             }
-            if ok {
+            CGImageDestinationAddImage(
+                destination, image,
+                [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+            )
+            if CGImageDestinationFinalize(destination) {
                 stats.finish(name: source.lastPathComponent, outcome: .converted)
             } else {
                 try? fm.removeItem(at: target)
@@ -315,45 +271,6 @@ private enum FolderJXLConverter {
             }
         }
         return .success(stats.snapshot())
-    }
-
-    nonisolated private static func run(
-        encoder: String, input: URL, output: URL, jpeg: Bool,
-        cancellation: ConversionCancellation
-    ) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: encoder)
-        var arguments = [input.path, output.path, "--quiet", "--num_threads=1"]
-        if jpeg {
-            arguments += ["--lossless_jpeg=1", "-d", "0"]
-        } else {
-            arguments += ["-d", "1"]
-        }
-        process.arguments = arguments
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-        cancellation.register(process)
-        defer { cancellation.unregister(process) }
-        do {
-            try process.run()
-            if cancellation.isCancelled, process.isRunning { process.terminate() }
-            process.waitUntilExit()
-        } catch {
-            return false
-        }
-        return !cancellation.isCancelled && process.terminationStatus == 0
-    }
-
-    nonisolated private static func pngData(from url: URL) -> Data? {
-        guard let image = FolderJPGConverter.orientedCGImage(from: url) else { return nil }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.png.identifier as CFString, 1, nil
-        ) else { return nil }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
     }
 }
 
@@ -460,9 +377,9 @@ struct ContentView: View {
             guard (note.object as? NSWindow) === hostWindow else { return }
             convertCurrentFolderToJPG()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .easyViewerConvertCurrentFolderToJXL)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: .easyViewerConvertCurrentFolderToHEIC)) { note in
             guard (note.object as? NSWindow) === hostWindow else { return }
-            convertCurrentFolderToJXL()
+            convertCurrentFolderToHEIC()
         }
         .background(
             CommandDeleteHandler(
@@ -1722,14 +1639,14 @@ struct ContentView: View {
         }
     }
 
-    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JXL 存入 jxl 子文件夹；
-    /// 已有 JXL 直接复制，JPEG 走 cjxl 无损转码，其它格式经 PNG 中转后编码。
-    private func convertCurrentFolderToJXL() {
+    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 HEIC 存入 heic 子文件夹；
+    /// 已有 HEIF/HEIC/HIF 直接复制，其它格式按 EXIF 方向转码为 .heic。
+    private func convertCurrentFolderToHEIC() {
         guard let currentURL else {
             showToast("请先打开一张图片")
             return
         }
-        conversionDialogTitle = "转换图片为 JXL"
+        conversionDialogTitle = "转换图片为 HEIC"
         conversionCompleted = 0
         conversionTotal = 0
         conversionCurrentName = ""
@@ -1743,7 +1660,7 @@ struct ContentView: View {
 
         let folder = currentURL.deletingLastPathComponent()
         Task.detached(priority: .userInitiated) {
-            let result = FolderJXLConverter.convert(in: folder, progress: { completed, total, name in
+            let result = FolderHEICConverter.convert(in: folder, progress: { completed, total, name in
                 Task { @MainActor in
                     self.conversionCompleted = completed
                     self.conversionTotal = total
@@ -1757,7 +1674,7 @@ struct ContentView: View {
                     self.stopConversionTimer()
                     self.conversionErrorMessage = error.message
                 case .success(let summary):
-                    self.applyConversionSummary(summary, folderName: "jxl", cancelled: token.isCancelled)
+                    self.applyConversionSummary(summary, folderName: "heic", cancelled: token.isCancelled)
                 }
             }
         }
