@@ -17,6 +17,68 @@ extension Notification.Name {
     static let easyViewerConvertCurrentFolderToHEIC = Notification.Name("EasyViewerConvertCurrentFolderToHEIC")
 }
 
+/// 已打开图片到窗口的映射：同一张图片只在一个窗口显示，重复打开时把原窗口置前。
+/// 用弱引用持有窗口，窗口关闭后条目会在查询时自动清理。
+final class OpenImageRegistry {
+    static let shared = OpenImageRegistry()
+
+    private final class WeakWindow {
+        weak var window: NSWindow?
+        init(_ window: NSWindow) { self.window = window }
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: WeakWindow] = [:]
+
+    static func canonicalKey(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// 该图片是否已在任意窗口打开（同时清理已失效的条目）。
+    func isOpen(_ url: URL) -> Bool {
+        let k = Self.canonicalKey(for: url)
+        lock.lock()
+        let holder = entries[k]
+        let exists = holder?.window != nil
+        if !exists { entries.removeValue(forKey: k) }
+        lock.unlock()
+        return exists
+    }
+
+    /// 查询图片已在哪个窗口打开（同时清理已失效的条目）。
+    func window(for url: URL) -> NSWindow? {
+        let k = Self.canonicalKey(for: url)
+        lock.lock()
+        defer { lock.unlock() }
+        let target = entries[k]?.window
+        if target == nil { entries.removeValue(forKey: k) }
+        return target
+    }
+
+    /// 把窗口置前并激活 App。
+    func bringToFront(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func register(_ url: URL, to window: NSWindow) {
+        lock.lock()
+        entries[Self.canonicalKey(for: url)] = WeakWindow(window)
+        lock.unlock()
+    }
+
+    func unregister(_ url: URL, from window: NSWindow) {
+        let k = Self.canonicalKey(for: url)
+        lock.lock()
+        if let holder = entries[k], holder.window === window || holder.window == nil {
+            entries.removeValue(forKey: k)
+        }
+        lock.unlock()
+    }
+}
+
 /// 转换过程的取消令牌：主线程设置取消，后台逐张检查后停止后续处理。
 nonisolated final class ConversionCancellation: @unchecked Sendable {
     private let lock = NSLock()
@@ -94,17 +156,23 @@ private enum FolderJPGConverter {
         let message: String
     }
 
+    /// 输出目录与原文件夹同级，命名为 `<原文件夹名>_<suffix>`，避免污染原文件夹。
+    nonisolated static func outputFolder(for folder: URL, suffix: String) -> URL {
+        folder.deletingLastPathComponent()
+            .appendingPathComponent(folder.lastPathComponent + "_" + suffix, isDirectory: true)
+    }
+
     nonisolated static func convert(
         in folder: URL,
         progress: @escaping @Sendable (Int, Int, String) -> Void,
         cancellation: ConversionCancellation
     ) -> Result<Summary, ConversionError> {
         let manager = FileManager.default
-        let jpegFolder = folder.appendingPathComponent("jpeg", isDirectory: true)
+        let jpegFolder = Self.outputFolder(for: folder, suffix: "jpeg")
         do {
             try manager.createDirectory(at: jpegFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            return .failure(ConversionError(message: "创建 jpeg 文件夹失败：\(error.localizedDescription)"))
+            return .failure(ConversionError(message: "创建 \(jpegFolder.lastPathComponent) 文件夹失败：\(error.localizedDescription)"))
         }
 
         let sources: [URL]
@@ -190,7 +258,7 @@ private enum FolderJPGConverter {
     }
 }
 
-/// 使用 ImageIO 把同目录图片转为 HEIC，输出到 heic 子文件夹。
+/// 使用 ImageIO 把同目录图片转为 HEIC，输出到原文件夹同级的 `<原文件夹名>_heic` 文件夹。
 private enum FolderHEICConverter {
     typealias Summary = FolderJPGConverter.Summary
     typealias ConversionError = FolderJPGConverter.ConversionError
@@ -204,11 +272,11 @@ private enum FolderHEICConverter {
         cancellation: ConversionCancellation
     ) -> Result<Summary, ConversionError> {
         let manager = FileManager.default
-        let heifFolder = folder.appendingPathComponent(outputFolderName, isDirectory: true)
+        let heifFolder = FolderJPGConverter.outputFolder(for: folder, suffix: outputFolderName)
         do {
             try manager.createDirectory(at: heifFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            return .failure(ConversionError(message: "创建 heic 文件夹失败：\(error.localizedDescription)"))
+            return .failure(ConversionError(message: "创建 \(heifFolder.lastPathComponent) 文件夹失败：\(error.localizedDescription)"))
         }
 
         let sources: [URL]
@@ -368,7 +436,9 @@ struct ContentView: View {
         )
         .overlay(
             FileDropZone(isTargeted: $isTargeted) { url in
-                loadImage(from: url)
+                if !openImageIfNotAlreadyOpen(url, closeFreshWindowOnDuplicate: false) {
+                    loadImage(from: url)
+                }
             }
         )
         .background(WindowAccessor(window: $hostWindow))
@@ -470,7 +540,19 @@ struct ContentView: View {
             isFocused = true
         }
         .onOpenURL { url in
-            loadImage(from: url)
+            if !openImageIfNotAlreadyOpen(url, closeFreshWindowOnDuplicate: true) {
+                loadImage(from: url)
+            }
+        }
+        .onChange(of: currentURL) { oldURL, newURL in
+            guard let window = hostWindow else { return }
+            if let oldURL { OpenImageRegistry.shared.unregister(oldURL, from: window) }
+            if let newURL { OpenImageRegistry.shared.register(newURL, to: window) }
+        }
+        .onChange(of: hostWindow) { _, newWindow in
+            // hostWindow 由 WindowAccessor 异步写入，补注册以免漏掉首张图片。
+            guard let newWindow, let url = currentURL else { return }
+            OpenImageRegistry.shared.register(url, to: newWindow)
         }
         .sheet(isPresented: $showsConversionDialog) {
             VStack(alignment: .leading, spacing: 14) {
@@ -1486,6 +1568,27 @@ struct ContentView: View {
         return image
     }
 
+    /// 显式打开（Finder 打开 / 拖入）：同一张图片已打开时不再重复加载，把原窗口置前。
+    /// 返回 true 表示调用方应放弃本次加载。
+    @discardableResult
+    private func openImageIfNotAlreadyOpen(_ url: URL, closeFreshWindowOnDuplicate: Bool) -> Bool {
+        guard let existing = OpenImageRegistry.shared.window(for: url), existing !== hostWindow else {
+            return false
+        }
+        // 外部打开会新建一个空窗口；重复时先关掉它，再把原来的窗口置前。
+        // hostWindow 由 WindowAccessor 异步绑定，延后一拍再取，避免漏关空窗口。
+        if closeFreshWindowOnDuplicate, currentURL == nil, droppedImage == nil {
+            let original = existing
+            let windowBinding = $hostWindow
+            DispatchQueue.main.async {
+                guard let fresh = windowBinding.wrappedValue, fresh !== original else { return }
+                fresh.close()
+            }
+        }
+        OpenImageRegistry.shared.bringToFront(existing)
+        return true
+    }
+
     private func loadImage(from url: URL) {
         let image = decodedImage(from: url)
         if image != nil, !Self.hasWarmedUpFaceDetection {
@@ -1598,7 +1701,7 @@ struct ContentView: View {
         }
     }
 
-    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JPG 存入 jpeg 子文件夹；
+    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 JPG 存入同级的 `<原文件夹名>_jpeg`；
     /// 非 JPG 转换，已有 JPG/JPEG 直接复制，RAW 不在白名单中因此跳过。
     private func convertCurrentFolderToJPG() {
         guard let currentURL else {
@@ -1618,6 +1721,7 @@ struct ContentView: View {
         showsConversionDialog = true
 
         let folder = currentURL.deletingLastPathComponent()
+        let outputFolderName = FolderJPGConverter.outputFolder(for: folder, suffix: "jpeg").lastPathComponent
         Task.detached(priority: .userInitiated) {
             let result = FolderJPGConverter.convert(in: folder, progress: { completed, total, name in
                 Task { @MainActor in
@@ -1633,13 +1737,13 @@ struct ContentView: View {
                     self.stopConversionTimer()
                     self.conversionErrorMessage = error.message
                 case .success(let summary):
-                    self.applyConversionSummary(summary, folderName: "jpeg", cancelled: token.isCancelled)
+                    self.applyConversionSummary(summary, folderName: outputFolderName, cancelled: token.isCancelled)
                 }
             }
         }
     }
 
-    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 HEIC 存入 heic 子文件夹；
+    /// 菜单栏触发：把当前图片所在文件夹中的图片统一为 HEIC 存入同级的 `<原文件夹名>_heic`；
     /// 已有 HEIF/HEIC/HIF 直接复制，其它格式按 EXIF 方向转码为 .heic。
     private func convertCurrentFolderToHEIC() {
         guard let currentURL else {
@@ -1659,6 +1763,7 @@ struct ContentView: View {
         showsConversionDialog = true
 
         let folder = currentURL.deletingLastPathComponent()
+        let outputFolderName = FolderJPGConverter.outputFolder(for: folder, suffix: "heic").lastPathComponent
         Task.detached(priority: .userInitiated) {
             let result = FolderHEICConverter.convert(in: folder, progress: { completed, total, name in
                 Task { @MainActor in
@@ -1674,7 +1779,7 @@ struct ContentView: View {
                     self.stopConversionTimer()
                     self.conversionErrorMessage = error.message
                 case .success(let summary):
-                    self.applyConversionSummary(summary, folderName: "heic", cancelled: token.isCancelled)
+                    self.applyConversionSummary(summary, folderName: outputFolderName, cancelled: token.isCancelled)
                 }
             }
         }
