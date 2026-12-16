@@ -17,7 +17,7 @@ extension Notification.Name {
     static let easyViewerConvertCurrentFolderToHEIC = Notification.Name("EasyViewerConvertCurrentFolderToHEIC")
 }
 
-/// 已打开图片到窗口的映射：同一张图片只在一个窗口显示，重复打开时把原窗口置前。
+/// 已打开图片到窗口的映射：同一张图片只在一个窗口显示，重复打开时关掉旧窗口、留新窗口。
 /// 用弱引用持有窗口，窗口关闭后条目会在查询时自动清理。
 final class OpenImageRegistry {
     static let shared = OpenImageRegistry()
@@ -53,14 +53,6 @@ final class OpenImageRegistry {
         let target = entries[k]?.window
         if target == nil { entries.removeValue(forKey: k) }
         return target
-    }
-
-    /// 把窗口置前并激活 App。
-    func bringToFront(_ window: NSWindow) {
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
-        window.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func register(_ url: URL, to window: NSWindow) {
@@ -436,9 +428,7 @@ struct ContentView: View {
         )
         .overlay(
             FileDropZone(isTargeted: $isTargeted) { url in
-                if !openImageIfNotAlreadyOpen(url, closeFreshWindowOnDuplicate: false) {
-                    loadImage(from: url)
-                }
+                loadImageReplacingOldWindow(url)
             }
         )
         .background(WindowAccessor(window: $hostWindow))
@@ -540,9 +530,7 @@ struct ContentView: View {
             isFocused = true
         }
         .onOpenURL { url in
-            if !openImageIfNotAlreadyOpen(url, closeFreshWindowOnDuplicate: true) {
-                loadImage(from: url)
-            }
+            loadImageReplacingOldWindow(url)
         }
         .onChange(of: currentURL) { oldURL, newURL in
             guard let window = hostWindow else { return }
@@ -1568,25 +1556,14 @@ struct ContentView: View {
         return image
     }
 
-    /// 显式打开（Finder 打开 / 拖入）：同一张图片已打开时不再重复加载，把原窗口置前。
-    /// 返回 true 表示调用方应放弃本次加载。
-    @discardableResult
-    private func openImageIfNotAlreadyOpen(_ url: URL, closeFreshWindowOnDuplicate: Bool) -> Bool {
-        guard let existing = OpenImageRegistry.shared.window(for: url), existing !== hostWindow else {
-            return false
+    /// 显式打开（Finder 打开 / 拖入）：若该图片已在其它窗口打开，保留本次窗口、关掉旧窗口（留新关旧）。
+    /// 先记下旧窗口，再正常加载，最后关闭旧窗口；加载时注册会把该图片映射到本次窗口。
+    private func loadImageReplacingOldWindow(_ url: URL) {
+        let oldWindow = OpenImageRegistry.shared.window(for: url)
+        loadImage(from: url)
+        if let oldWindow, oldWindow !== hostWindow {
+            oldWindow.close()
         }
-        // 外部打开会新建一个空窗口；重复时先关掉它，再把原来的窗口置前。
-        // hostWindow 由 WindowAccessor 异步绑定，延后一拍再取，避免漏关空窗口。
-        if closeFreshWindowOnDuplicate, currentURL == nil, droppedImage == nil {
-            let original = existing
-            let windowBinding = $hostWindow
-            DispatchQueue.main.async {
-                guard let fresh = windowBinding.wrappedValue, fresh !== original else { return }
-                fresh.close()
-            }
-        }
-        OpenImageRegistry.shared.bringToFront(existing)
-        return true
     }
 
     private func loadImage(from url: URL) {
